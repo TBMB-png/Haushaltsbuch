@@ -43,12 +43,12 @@ input.num{font-family:var(--num)}
 <div id="banner"></div>
 <main id="main"></main>
 </div>
-<input type="file" id="scan-cam" accept="image/*" capture="environment" hidden><input type="file" id="scan-file" accept="image/*" hidden>
+<input type="file" id="scan-cam" accept="image/*" capture="environment" hidden><input type="file" id="scan-file" accept="image/*" hidden><input type="file" id="scan-pdf" accept="application/pdf,.pdf" hidden>
 <div id="toast" role="status" hidden></div>
 <script>
 /* Selbst-Aktualisierung: holt die Seite frisch von GitHub (am Zwischenspeicher vorbei)
    und lädt neu, wenn dort eine andere Ausgabe liegt. BUILD ändert sich bei jeder neuen Ausgabe. */
-const BUILD='2026-12-23-app1';
+const BUILD='2026-12-23-digital1';
 let letztePruefung=0,fotoBis=0;
 async function neuePruefen(){
  if(Date.now()<fotoBis||Date.now()-letztePruefung<60000)return;letztePruefung=Date.now();
@@ -138,27 +138,39 @@ const SCANFEHLER={key:'Der Claude-Schlüssel wurde abgelehnt. Prüfe das Secret 
  zeit:'Das Lesen hat zu lange gedauert. Bitte noch einmal versuchen.',
  konfig:'Der Scan ist noch nicht fertig eingerichtet: Das Secret ANTHROPIC_API_KEY fehlt in Supabase.',
  abgeschnitten:'Der Bon ist zu lang für einen Durchgang. Bitte die Positionen von Hand ergänzen oder zwei Fotos nacheinander scannen.',
- bild:'Das Bild konnte nicht verarbeitet werden. Bitte ein anderes Foto versuchen.'};
+ bild:'Das Bild konnte nicht verarbeitet werden. Bitte ein anderes Foto versuchen.',
+ pdf:'Diese PDF-Datei konnte nicht gelesen werden. Sie darf höchstens 5 MB groß und nicht mit einem Passwort geschützt sein.'};
 function readB64(blob){return new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(String(r.result).split(',')[1]);r.onerror=no;r.readAsDataURL(blob)})}
-async function prepImage(file){ // verkleinern und als JPEG kodieren
+async function prepImages(file){ // verkleinern und als JPEG kodieren, Ergebnis ist eine Liste
  let bmp,url;
  try{bmp=await createImageBitmap(file,{imageOrientation:'from-image'})}
  catch(e){url=URL.createObjectURL(file);bmp=await new Promise((ok,no)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=no;i.src=url})}
  const w=bmp.width||bmp.naturalWidth,h=bmp.height||bmp.naturalHeight,k=Math.min(1,2000/Math.max(w,h));
- const c=document.createElement('canvas');c.width=Math.max(1,Math.round(w*k));c.height=Math.max(1,Math.round(h*k));
- const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(bmp,0,0,c.width,c.height);
- if(url)URL.revokeObjectURL(url);if(bmp.close)bmp.close();
- const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',0.88));if(!blob)throw new Error('kein Bild');
- return readB64(blob)}
+ const draw=async(y,sh,W,H)=>{const c=document.createElement('canvas');c.width=W;c.height=H;
+  const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,W,H);x.drawImage(bmp,0,y,w,sh,0,0,W,H);
+  const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',0.88));if(!blob)throw new Error('kein Bild');return readB64(blob)};
+ const out=[];
+ try{
+  if(h/w<=2.5)out.push(await draw(0,h,Math.max(1,Math.round(w*k)),Math.max(1,Math.round(h*k))));
+  else{ // langes Bildschirmfoto: in überlappende Abschnitte teilen, sonst wird die Schrift zu klein
+   const T=1500,O=120,s=Math.min(1,1000/w,(6*T-5*O)/h),W=Math.max(1,Math.round(w*s)),H=Math.round(h*s);
+   for(let y=0;;y+=T-O){const t=Math.min(T,H-y);out.push(await draw(y/s,t/s,W,t));if(y+t>=H)break}}
+ }finally{if(url)URL.revokeObjectURL(url);if(bmp.close)bmp.close()}
+ return out}
 async function scanBon(file){
  if(scan.busy||phase!=='app')return;scan.busy=true;scan.msg='';render();
  try{
-  let image;try{image=await prepImage(file)}catch(e){scan.msg=SCANFEHLER.bild+' (Dateiformat nicht lesbar)';return}
-  const {data,error}=await db.functions.invoke('bon-scan',{body:{image,mediaType:'image/jpeg',kategorien:S.cats.map(c=>({id:c.id,name:c.name}))},signal:AbortSignal.timeout(110000)});
+  let body;
+  if(file.type==='application/pdf'||/\.pdf$/i.test(file.name)){
+   if(file.size>5e6){scan.msg=SCANFEHLER.pdf;return}
+   try{body={pdf:await readB64(file)}}catch(e){scan.msg=SCANFEHLER.pdf;return}
+  }else{
+   try{const images=await prepImages(file);body={mediaType:'image/jpeg',...(images.length>1?{images}:{image:images[0]})}}catch(e){scan.msg=SCANFEHLER.bild+' (Dateiformat nicht lesbar)';return}}
+  const {data,error}=await db.functions.invoke('bon-scan',{body:{...body,kategorien:S.cats.map(c=>({id:c.id,name:c.name}))},signal:AbortSignal.timeout(110000)});
   if(error){const st=error.context&&error.context.status;
-   scan.msg=st===404?'Die Scan-Funktion ist noch nicht in Supabase eingerichtet.':st===401||st===403?'Keine Berechtigung zum Scannen. Bitte abmelden und neu anmelden.':'Der Scan hat nicht geklappt. Prüfe die Internetverbindung und versuche es erneut.';return}
+   scan.msg=st===404?'Die Scan-Funktion ist noch nicht in Supabase eingerichtet.':st===400?(body.pdf?SCANFEHLER.pdf:SCANFEHLER.bild)+' Falls das bei jeder Datei passiert, ist die Scan-Funktion in Supabase noch nicht auf dem neuesten Stand.':st===401||st===403?'Keine Berechtigung zum Scannen. Bitte abmelden und neu anmelden.':'Der Scan hat nicht geklappt. Prüfe die Internetverbindung und versuche es erneut.';return}
   if(!data||!data.ok){scan.msg=SCANFEHLER[data&&data.fehler]||'Der Scan hat nicht geklappt. Bitte noch einmal versuchen.';return}
-  if(!data.ist_bon){scan.msg='Auf dem Foto wurde kein Kassenbon erkannt.';return}
+  if(!data.ist_bon){scan.msg='In der Datei wurde kein Kassenbon erkannt.';return}
   D={id:null,date:data.datum||today(),touched:!!data.datum,shop:data.geschaeft||'',sum:data.summe_cent>0?plain(data.summe_cent):'',
    pos:data.positionen.map(p=>({name:p.name,price:plain(p.cents),cat:S.cats.some(c=>c.id===p.cat)?p.cat:'sonst'}))};
   if(!D.pos.length)D.pos=[newPos()];
@@ -183,8 +195,8 @@ function draftInfo(){const t=D.pos.reduce((a,p)=>a+(cents(p.price)||0),0),s=cent
 
 function vBons(){const list=[...S.bons].sort((a,b)=>b.date.localeCompare(a.date));let last='';
  return `<section class="box"><h2>${D.id?'Bon bearbeiten':'Neuer Bon'}</h2>
- ${D.id?'':`<div class="row"><button class="primary" data-a="cam"${scan.busy?' disabled':''}>${scan.busy?'Bon wird gelesen …':'Foto aufnehmen'}</button><button data-a="pick"${scan.busy?' disabled':''}>Aus Galerie</button></div>
- <p class="muted" role="status">${esc(scan.msg)||'Foto vom Kassenbon aufnehmen oder aus der Galerie wählen. Die Positionen erscheinen unten zur Kontrolle. Das Foto wird nicht gespeichert.'}</p>`}
+ ${D.id?'':`<div class="row"><button class="primary" data-a="cam"${scan.busy?' disabled':''}>${scan.busy?'Bon wird gelesen …':'Foto aufnehmen'}</button><button data-a="pick"${scan.busy?' disabled':''}>Aus Galerie</button><button data-a="pdf"${scan.busy?' disabled':''}>PDF-Bon</button></div>
+ <p class="muted" role="status">${esc(scan.msg)||'Kassenbon fotografieren, ein Bildschirmfoto aus der Galerie wählen oder einen digitalen Bon als PDF öffnen. Die Positionen erscheinen unten zur Kontrolle. Foto und PDF werden nicht im Haushaltsbuch gespeichert.'}</p>`}
  <div class="grid">${field('Datum','d-date',D.date,'type="date"')}${field('Geschäft','d-shop',D.shop)}</div>
  ${D.pos.map((p,i)=>`<div class="pos"><input id="p-name-${i}" aria-label="Artikel ${i+1}" placeholder="Artikel" value="${esc(p.name)}"><input id="p-price-${i}" class="num" aria-label="Preis ${i+1} in Euro" placeholder="0,00" inputmode="text" value="${esc(p.price)}">
  <div class="l2"><select id="p-cat-${i}" aria-label="Kategorie ${i+1}">${opts(p.cat)}</select>${D.pos.length>1?`<button data-a="rmpos:${i}" aria-label="Position ${i+1} entfernen">✕</button>`:''}</div></div>`).join('')}
@@ -258,7 +270,7 @@ function csv(){const q=s=>{s=String(s);if(/^[=+\-@\t\r]/.test(s))s="'"+s;return 
  return '﻿'+rows.map(r=>r.join(';')).join('\r\n')}
 
 const acts={
- tab:k=>{tab=k},pick:()=>{fotoBis=Date.now()+180000;const f=$('#scan-file');if(f)f.click()},cam:()=>{fotoBis=Date.now()+180000;const f=$('#scan-cam');if(f)f.click()},addpos:()=>{D.pos.push({...newPos(),cat:D.pos[D.pos.length-1].cat})},rmpos:i=>{D.pos.splice(+i,1)},
+ tab:k=>{tab=k},pick:()=>{fotoBis=Date.now()+180000;const f=$('#scan-file');if(f)f.click()},pdf:()=>{fotoBis=Date.now()+180000;const f=$('#scan-pdf');if(f)f.click()},cam:()=>{fotoBis=Date.now()+180000;const f=$('#scan-cam');if(f)f.click()},addpos:()=>{D.pos.push({...newPos(),cat:D.pos[D.pos.length-1].cat})},rmpos:i=>{D.pos.splice(+i,1)},
  cancel:()=>{D=newDraft();F=newFix();scan.msg=''},
  savebon:async()=>{const used=D.pos.filter(p=>p.name.trim()||p.price.trim());
   if(!D.touched&&!D.id)D.date=today();
@@ -301,7 +313,7 @@ document.addEventListener('input',e=>{const t=e.target,id=t.id;let m;
  else if(id.startsWith('f-'))F[id.slice(2)]=t.value;
  if(id.startsWith('p-price')||id==='d-sum')$('#info').innerHTML=draftInfo()});
 document.addEventListener('change',async e=>{const t=e.target;
- if((t.id==='scan-file'||t.id==='scan-cam')&&t.files[0]){const f=t.files[0];t.value='';fotoBis=0;scanBon(f);return}
+ if((t.id==='scan-file'||t.id==='scan-cam'||t.id==='scan-pdf')&&t.files[0]){const f=t.files[0];t.value='';fotoBis=0;scanBon(f);return}
  if(t.dataset.cat){const n=t.value.trim(),c=S.cats.find(x=>x.id===t.dataset.cat);err='';
   if(n===c.name)return;
   if(!n||S.cats.some(x=>x!==c&&x.name.toLowerCase()===n.toLowerCase())){t.value=c.name;toast('Name ist leer oder schon vergeben.');return}
